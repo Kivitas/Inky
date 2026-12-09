@@ -162,7 +162,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--min-p", type=float, default=0.0, help="min-p threshold relative to top token probability")
     parser.add_argument("--repetition-penalty", type=float, default=None)
-    parser.add_argument("--no-repeat-ngram-size", type=int, default=4, help="0 turns it off; 1 is rejected")
+    parser.add_argument("--no-repeat-ngram-size", type=int, default=None,
+                        help="0 turns it off; 1 is rejected; unset uses the style profile (or 4)")
     parser.add_argument("--repeat-window", type=int, default=None, help="limit repetition rules to the last N tokens")
     parser.add_argument("--bad-words", default=None, help="comma-separated words or phrases to block")
     parser.add_argument("--default-bad-words", action="store_true", help="also block inky.style.STOCK_PHRASES")

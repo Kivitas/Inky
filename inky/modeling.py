@@ -447,7 +447,9 @@ class InkyModel(InkyGenerationMixin, InkyDecisionMixin, PreTrainedModel):
             cache.core = [None] * loops
             cache.prefix = [None] * loops
 
-        prior_steps = float(REASONING_MODES[eff_reasoning]) if eff_reasoning is not None else None
+        # The halting prior follows the effective loop count. That is the mode's count unless num_loops overrides it,
+        # so an explicit num_loops with a mode set does not keep the mode's prior.
+        prior_steps = float(loops) if eff_reasoning is not None else None
         conv_weight = 1.0 if getattr(self.config, "convergence_halting", False) else 0.0
 
         mor = self.config.routing_mode == "mor"
@@ -740,7 +742,7 @@ class InkyModel(InkyGenerationMixin, InkyDecisionMixin, PreTrainedModel):
         self.eval()
         cfg = self.config
         L = int(resolved_loops) if resolved_loops is not None else cfg.max_recurrent_loops
-        prior_steps = float(REASONING_MODES[eff_reasoning]) if eff_reasoning is not None else None
+        prior_steps = float(L) if eff_reasoning is not None else None      # follows num_loops when it overrides the mode
         conv_weight = 1.0 if getattr(cfg, "convergence_halting", False) else 0.0
 
         cos, sin = self.rope(0, S)

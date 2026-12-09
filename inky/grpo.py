@@ -523,7 +523,7 @@ class ContinualGRPOTrainer:
             self.ref_model.eval()
             self.ref_model.requires_grad_(False)
         elif ref_mode == "params":
-            self._ref_params = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+            self._ref_params = {n: t.detach().clone() for n, t in self._float_state().items()}
 
         self.step_count: int = 0
         self.nonfinite_skips: int = 0
@@ -539,9 +539,9 @@ class ContinualGRPOTrainer:
         if self.ref_mode == "none":
             return
         if self.ref_mode == "params":
-            for n, p in self.model.named_parameters():
+            for n, t in self._float_state().items():
                 if n in self._ref_params:
-                    self._ref_params[n].mul_(1.0 - tau).add_(p.detach(), alpha=tau)
+                    self._ref_params[n].mul_(1.0 - tau).add_(t.detach(), alpha=tau)
             return
         if tau == 1.0:
             self.ref_model.load_state_dict(self.model.state_dict())
@@ -605,6 +605,14 @@ class ContinualGRPOTrainer:
             resp = resp[: resp.index(int(eos)) + 1]
         return resp
 
+    def _float_state(self) -> Dict[str, torch.Tensor]:
+        """Floating-point parameters and buffers of the live model (e.g. MoE ``balance_bias``), by name."""
+        state: Dict[str, torch.Tensor] = dict(self.model.named_parameters())
+        for n, b in self.model.named_buffers():
+            if b.dtype.is_floating_point:
+                state[n] = b
+        return state
+
     @torch.no_grad()
     def _ref_log_probs(self, batch_ids, attn, loops, reasoning, style, prompt_len, resp_mask):
         if self.ref_mode == "none":
@@ -613,12 +621,12 @@ class ContinualGRPOTrainer:
         if self.ref_mode == "copy":
             self.ref_model.eval()
             logits = self.ref_model(batch_ids, **kw).logits
-        else:  # swap the snapshot in, run, swap the live weights back
+        else:  # state-dict style swap of params + float buffers: snapshot in, run, live tensors back exactly
+            state = self._float_state()
             live = {}
-            params = dict(self.model.named_parameters())
             for n, snap in self._ref_params.items():
-                live[n] = params[n].data
-                params[n].data = snap
+                live[n] = state[n].data
+                state[n].data = snap
             was_training = self.model.training
             self.model.eval()
             try:
@@ -626,7 +634,7 @@ class ContinualGRPOTrainer:
                 self.model.reset_moe_load()
             finally:
                 for n, d in live.items():
-                    params[n].data = d
+                    state[n].data = d
                 if was_training:
                     self.model.train()
         lp, _ = sequence_log_probs(logits, batch_ids, prompt_len=prompt_len)

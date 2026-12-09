@@ -26,13 +26,13 @@ class InkyGenerationMixin:
         input_ids: torch.Tensor,
         max_new_tokens: int = 256,
         do_sample: bool = True,
-        temperature: float = 0.8,
-        top_k: int = 50,
-        top_p: float = 0.95,
-        repetition_penalty: float = 1.1,
+        temperature: Optional[float] = None,
+        top_k: Optional[int] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
         eos_token_id: Union[int, None, object] = _USE_CONFIG_EOS,
         num_loops: Optional[int] = None,
-        no_repeat_ngram_size: int = 4,
+        no_repeat_ngram_size: Optional[int] = None,
         bad_word_ids: Optional[Sequence[Sequence[int]]] = None,
         reduce_scratch_blocks: bool = False,
         report: bool = False,
@@ -50,6 +50,10 @@ class InkyGenerationMixin:
         style_overrides: Optional[Dict[str, object]] = None,
     ):
         """Sample a continuation.
+
+        ``temperature``, ``top_k``, ``top_p``, ``repetition_penalty`` and ``no_repeat_ngram_size`` default
+        to None (not provided). An explicit value always wins; otherwise the ``style_mode`` profile
+        supplies it, and with no profile the built-in values 0.8, 50, 0.95, 1.1 and 4 are used.
 
         ``style_overrides`` overrides entries of the ``style_mode`` profile (see
         ``style.get_style_profile``), e.g. ``{"stock_word_penalty": 3.0}``. The model config's
@@ -94,7 +98,7 @@ class InkyGenerationMixin:
                 "no_repeat_ngram_size=1 would ban every token already seen; use 0 to turn the rule off "
                 "or a value >= 2"
             )
-        if no_repeat_ngram_size < 0:
+        if no_repeat_ngram_size is not None and no_repeat_ngram_size < 0:
             raise ValueError(f"no_repeat_ngram_size must be >= 0, got {no_repeat_ngram_size}")
         if repeat_window is not None and repeat_window < 1:
             raise ValueError(f"repeat_window must be None or >= 1, got {repeat_window}")
@@ -104,19 +108,12 @@ class InkyGenerationMixin:
             raise ValueError(f"stock_word_penalty must be >= 0, got {stock_word_penalty}")
         if not 0.0 <= float(min_p) <= 1.0:
             raise ValueError(f"min_p must be in [0, 1], got {min_p}")
-        if do_sample and temperature < 0:
-            raise ValueError(f"temperature must be >= 0, got {temperature}")
-        if not 0.0 < top_p <= 1.0:
-            raise ValueError(f"top_p must be in (0, 1], got {top_p}")
-        if top_k < 0:
-            raise ValueError(f"top_k must be >= 0, got {top_k}")
-        if repetition_penalty <= 0:
-            raise ValueError(f"repetition_penalty must be > 0, got {repetition_penalty}")
         if max_new_tokens < 0:
             raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
         eff_reasoning = reasoning_mode if reasoning_mode is not None else getattr(cfg, "reasoning_mode", None)
         eff_style = style_mode if style_mode is not None else getattr(cfg, "style_mode", None)
         resolved_loops = resolve_reasoning_loops(eff_reasoning, num_loops)
+        # Precedence for the sampling params: explicit argument > style profile > built-in default.
         if eff_style is not None:
             if eff_style not in STYLE_MODES:
                 raise ValueError(f"style_mode must be one of {STYLE_MODES} or None, got {eff_style!r}")
@@ -125,16 +122,15 @@ class InkyGenerationMixin:
             style_ctrl = build_style_controls(eff_style, encode=encode, overrides=merged_over or None)
             if min_p == 0.0:
                 min_p = float(style_ctrl["min_p"])
-            # Profile sampling params replace the signature defaults only (explicit values win).
-            if temperature == 0.8:
+            if temperature is None:
                 temperature = float(style_ctrl["temperature"])
-            if top_k == 50:
+            if top_k is None:
                 top_k = int(style_ctrl["top_k"])
-            if top_p == 0.95:
+            if top_p is None:
                 top_p = float(style_ctrl["top_p"])
-            if repetition_penalty == 1.1:
+            if repetition_penalty is None:
                 repetition_penalty = float(style_ctrl["repetition_penalty"])
-            if no_repeat_ngram_size == 4:
+            if no_repeat_ngram_size is None:
                 no_repeat_ngram_size = int(style_ctrl["no_repeat_ngram_size"])
             if style_ctrl["bad_word_ids"]:
                 valid_bads = [
@@ -148,6 +144,25 @@ class InkyGenerationMixin:
                     soft_penalty_ids = list(soft_penalty_ids or []) + valid_soft
                     if stock_word_penalty == 0.0:
                         stock_word_penalty = float(style_ctrl["stock_word_penalty"])
+        # No profile supplied the value and the caller did not either: fall back to the built-in defaults.
+        if temperature is None:
+            temperature = 0.8
+        if top_k is None:
+            top_k = 50
+        if top_p is None:
+            top_p = 0.95
+        if repetition_penalty is None:
+            repetition_penalty = 1.1
+        if no_repeat_ngram_size is None:
+            no_repeat_ngram_size = 4
+        if do_sample and temperature < 0:
+            raise ValueError(f"temperature must be >= 0, got {temperature}")
+        if not 0.0 < top_p <= 1.0:
+            raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+        if top_k < 0:
+            raise ValueError(f"top_k must be >= 0, got {top_k}")
+        if repetition_penalty <= 0:
+            raise ValueError(f"repetition_penalty must be > 0, got {repetition_penalty}")
         if eff_reasoning is not None:
             scratch_max_note_tokens = resolve_reasoning_scratch_budget(
                 eff_reasoning, scratch_max_note_tokens, DEFAULT_MAX_NOTE_TOKENS
