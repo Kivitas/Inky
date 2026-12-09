@@ -10,6 +10,9 @@ the block from context, keeping only the text that follows it. The three scratch
 the 50,000 tokens of EOS_Tokenizer and must be added to that tokenizer as special tokens.
 """
 
+import inspect
+import re
+
 from transformers import PretrainedConfig
 
 # Built-in reasoning modes and their thinking loop counts:
@@ -33,6 +36,54 @@ REASONING_SCRATCH_BUDGETS: dict[str, int] = {
 #   - "formal":   composed, articulate, scholarly/literary prose; avoids slang & casual contractions
 #   - "informal": warm, natural, conversational human cadence; avoids stiff/bureaucratic connectors
 STYLE_MODES: tuple[str, ...] = ("formal", "informal")
+
+
+# Hybrid presets (InkyConfig.hybrid_linear_128k): "1:N" means one latent-attention layer per N linear
+# (GatedDeltaNet) layers in each recurrent loop. The attention layer comes last in the loop.
+_HYBRID_RATIO_RE = re.compile(r"1:([1-9][0-9]*)")
+# Loop counts tuned for the 1:3 and 1:7 ratios; any other N uses _HYBRID_DEFAULT_LOOPS unless the caller
+# passes max_recurrent_loops.
+_HYBRID_LOOPS: dict[int, int] = {3: 5, 7: 3}
+_HYBRID_DEFAULT_LOOPS = 3
+
+
+def parse_hybrid_ratio(ratio) -> int:
+    """Return N for an attention-to-linear ratio "1:N" (integer N >= 1). Anything else raises ValueError."""
+    if not isinstance(ratio, str):
+        raise ValueError(f"ratio must be a string '1:N' with integer N >= 1, got {ratio!r}")
+    match = _HYBRID_RATIO_RE.fullmatch(ratio)
+    if match is None:
+        raise ValueError(f"ratio must be '1:N' with integer N >= 1 (e.g. '1:3', '1:7'), got {ratio!r}")
+    return int(match.group(1))
+
+
+def hybrid_layer_pattern(ratio: str = "1:3") -> tuple:
+    """Layer kinds of one recurrent loop for a hybrid preset at ``ratio``.
+
+    ``hybrid_layer_pattern("1:3") == ("linear", "linear", "linear", "attention")``; ``"1:N"`` gives N linear
+    layers followed by one attention layer. The same tuple is ``InkyConfig.layer_pattern`` for the preset."""
+    return ("linear",) * parse_hybrid_ratio(ratio) + ("attention",)
+
+
+def _check_preset_overrides(preset: str, overrides: dict, must_equal: dict | None = None) -> None:
+    """Reject override names that are not InkyConfig fields, and overrides that contradict a preset's layout."""
+    params = inspect.signature(InkyConfig.__init__).parameters
+    valid = {name for name, p in params.items()
+             if name != "self" and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)}
+    unknown = sorted(set(overrides) - valid)
+    if unknown:
+        raise ValueError(f"{preset}() got unknown config field(s): {', '.join(unknown)}")
+    for name, expected in (must_equal or {}).items():
+        if name not in overrides:
+            continue
+        given = overrides[name]
+        if isinstance(given, list):
+            given = tuple(given)
+        if given != expected:
+            raise ValueError(
+                f"{preset}() fixes {name}={expected!r} from its layer pattern; got {name}={overrides[name]!r} "
+                f"(change the ratio argument instead)"
+            )
 
 
 def resolve_reasoning_loops(
@@ -562,20 +613,47 @@ class InkyConfig(PretrainedConfig):
         defaults.update(overrides)
         return cls(**defaults)
 
+    @property
+    def layer_pattern(self) -> tuple:
+        """Kind of each recurrent layer in loop order: ``"linear"`` for ``ssm_mixer_layers`` (GatedDeltaNet or
+        SSM mixer) and ``"attention"`` otherwise (latent attention, or GQA). ``hybrid_linear_128k("1:3")`` gives
+        ``("linear", "linear", "linear", "attention")``."""
+        mixers = set(self.ssm_mixer_layers)
+        return tuple("linear" if i in mixers else "attention" for i in range(self.num_recurrent_layers))
+
+    @property
+    def layer_ratio(self) -> str | None:
+        """``"1:N"`` when each loop has exactly one attention layer and N >= 1 linear layers, else None."""
+        pattern = self.layer_pattern
+        n_linear = pattern.count("linear")
+        if pattern.count("attention") != 1 or n_linear == 0:
+            return None
+        return f"1:{n_linear}"
+
     @classmethod
     def hybrid_linear_128k(cls, ratio: str = "1:3", **overrides) -> "InkyConfig":
-        """Preset with 128k context (Multi-Head Latent Attention) mixed with linear recurrent layers
-        (GatedDeltaNet / SelectiveSSM) at a 1:3 or 1:7 attention-to-linear ratio."""
-        if ratio == "1:3":
-            rec_layers = 4
-            linear_layers = (0, 1, 2)  # 3 linear layers + 1 MLA layer per loop (1:3 ratio)
-            loops = 5
-        elif ratio == "1:7":
-            rec_layers = 8
-            linear_layers = (0, 1, 2, 3, 4, 5, 6)  # 7 linear layers + 1 MLA layer per loop (1:7 ratio)
-            loops = 3
-        else:
-            raise ValueError(f"ratio must be '1:3' or '1:7', got {ratio!r}")
+        """Preset with 128k context: latent attention (MLA) mixed with linear recurrent layers (GatedDeltaNet).
+
+        ``ratio`` is ``"1:N"`` with N >= 1 (``"1:3"``, ``"1:7"``, ...): each recurrent loop runs N linear layers
+        and then one MLA layer, so ``layer_pattern`` is ``("linear",) * N + ("attention",)`` and
+        ``layer_ratio`` is ``ratio``. Loop counts come from ``_HYBRID_LOOPS`` (5 for 1:3, 3 for 1:7, 3 otherwise)
+        and can be overridden with ``max_recurrent_loops``. ``max_position_embeddings`` is 131072.
+
+        Raises ValueError for a malformed ratio, for an unknown field name, for ``num_recurrent_layers`` or
+        ``ssm_mixer_layers`` overrides that contradict the ratio, for ``attention_type`` other than "mla", and for
+        loop counts with min > max.
+        """
+        n = parse_hybrid_ratio(ratio)
+        rec_layers = n + 1
+        linear_layers = tuple(range(n))
+        _check_preset_overrides(
+            "hybrid_linear_128k", overrides,
+            must_equal={
+                "num_recurrent_layers": rec_layers,
+                "ssm_mixer_layers": linear_layers,
+                "attention_type": "mla",
+            },
+        )
         defaults = dict(
             max_position_embeddings=131072,
             rope_theta=2000000.0,
@@ -583,17 +661,24 @@ class InkyConfig(PretrainedConfig):
             num_recurrent_layers=rec_layers,
             ssm_mixer_layers=linear_layers,
             linear_mixer_type="gated_deltanet",
-            max_recurrent_loops=loops,
+            max_recurrent_loops=_HYBRID_LOOPS.get(n, _HYBRID_DEFAULT_LOOPS),
             min_recurrent_loops=2,
         )
         defaults.update(overrides)
+        if not 1 <= int(defaults["min_recurrent_loops"]) <= int(defaults["max_recurrent_loops"]):
+            raise ValueError(
+                f"hybrid_linear_128k(): need 1 <= min_recurrent_loops <= max_recurrent_loops, got "
+                f"{defaults['min_recurrent_loops']} and {defaults['max_recurrent_loops']}"
+            )
         return cls(**defaults)
 
     @classmethod
     def ultra_sparse_jepa(cls, **overrides) -> "InkyConfig":
         """Ultra-Sparse MoE (shared expert + high routed expert count) paired with the JEPA executive
-        controller, Product-Key External Memory Bank (B), 1:3 Hybrid Linear/MLA layers, and 10-loop 'max'
-        thinking capacity."""
+        controller, Product-Key External Memory Bank (B), 1:3 Hybrid Linear/MLA layers (``layer_pattern``
+        ``("linear", "linear", "linear", "attention")``, ``layer_ratio`` "1:3"), and 10-loop 'max' thinking
+        capacity. Raises ValueError for unknown config field names."""
+        _check_preset_overrides("ultra_sparse_jepa", overrides)
         defaults = dict(
             max_recurrent_loops=REASONING_MODES["max"],
             min_recurrent_loops=REASONING_MODES["low"],
