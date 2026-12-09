@@ -623,7 +623,9 @@ class InkyConfig(PretrainedConfig):
 
     @property
     def layer_ratio(self) -> str | None:
-        """``"1:N"`` when each loop has exactly one attention layer and N >= 1 linear layers, else None."""
+        """``"1:N"`` when the loop has exactly one attention layer and N >= 1 linear layers, else None.
+
+        Only the counts are checked; the position of the attention layer in the loop is not."""
         pattern = self.layer_pattern
         n_linear = pattern.count("linear")
         if pattern.count("attention") != 1 or n_linear == 0:

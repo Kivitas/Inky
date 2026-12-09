@@ -45,7 +45,7 @@ class InkyGenerationMixin:
         blocked_token_ids: Optional[Sequence[int]] = None,
         reasoning_mode: Optional[str] = None,
         style_mode: Optional[str] = None,
-        min_p: float = 0.0,
+        min_p: Optional[float] = None,
         encode: Optional[Callable[[str], Sequence[int]]] = None,
         style_overrides: Optional[Dict[str, object]] = None,
     ):
@@ -106,6 +106,9 @@ class InkyGenerationMixin:
             raise ValueError(f"scratch_max_note_tokens must be None or >= 0, got {scratch_max_note_tokens}")
         if stock_word_penalty < 0:
             raise ValueError(f"stock_word_penalty must be >= 0, got {stock_word_penalty}")
+        min_p_explicit = min_p is not None
+        if min_p is None:
+            min_p = 0.0
         if not 0.0 <= float(min_p) <= 1.0:
             raise ValueError(f"min_p must be in [0, 1], got {min_p}")
         if max_new_tokens < 0:
@@ -120,7 +123,7 @@ class InkyGenerationMixin:
             merged_over = dict(getattr(cfg, "style_profile_overrides", None) or {})
             merged_over.update(style_overrides or {})
             style_ctrl = build_style_controls(eff_style, encode=encode, overrides=merged_over or None)
-            if min_p == 0.0:
+            if not min_p_explicit:
                 min_p = float(style_ctrl["min_p"])
             if temperature is None:
                 temperature = float(style_ctrl["temperature"])

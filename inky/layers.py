@@ -80,12 +80,12 @@ class RMSNorm(nn.Module):
 class RotaryEmbedding(nn.Module):
     def __init__(self, dim: int, max_positions: int, base: float):
         super().__init__()
-        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-        freqs = torch.outer(torch.arange(max_positions, dtype=torch.float32), inv_freq)
+        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float64) / dim))
+        freqs = torch.outer(torch.arange(max_positions, dtype=torch.float64), inv_freq)
         emb = torch.cat([freqs, freqs], dim=-1)
         # Persistent so that from_pretrained restores the exact tables instead of rebuilding them.
-        self.register_buffer("cos", emb.cos())
-        self.register_buffer("sin", emb.sin())
+        self.register_buffer("cos", emb.cos().float())
+        self.register_buffer("sin", emb.sin().float())
 
     def _apply(self, fn, recurse: bool = True):
         """Moves and casts the module as usual, but keeps the tables in float32.
@@ -227,6 +227,9 @@ class MultiLatentAttention(nn.Module):
         the cache entry still holds every position, a one-token decode just reads the last ``window`` of them."""
         B, S, _ = x.shape
         H = self.num_heads
+        if window is not None and (isinstance(window, bool) or not isinstance(window, int) or window < 1):
+            # window=0 would slice c_kv[:, -0:] (the whole cache) on decode but mask every key on prefill.
+            raise ValueError(f"window must be a positive int or None, got {window!r}")
 
         q = self.q_b_proj(self.q_a_norm(self.q_a_proj(x))).view(B, S, H, self.qk_dim).transpose(1, 2)
         q_nope, q_pe = self._split_q(q, cos, sin)
